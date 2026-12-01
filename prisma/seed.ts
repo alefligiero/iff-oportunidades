@@ -2,6 +2,12 @@ import { PrismaClient, Role, VacancyType, VacancyStatus, VacancyModality } from 
 import bcrypt from 'bcrypt';
 import fs from 'fs/promises';
 import path from 'path';
+import {
+  buildTceFileBaseName,
+  buildTceTemplateData,
+  convertDocxBufferToPdf,
+  generateTceDocxBuffer,
+} from '../src/lib/tce-document';
 
 const prisma = new PrismaClient();
 
@@ -19,40 +25,92 @@ const Course = {
   TEC_QUIMICA_CONCOMITANTE: 'TEC_QUIMICA_CONCOMITANTE',
 } as const;
 
-// Helper para copiar PDF de exemplo e gerar nome único
+// Mesma regra de src/lib/file-upload.ts (getUploadDir): fora de public/
+function getUploadsDir(): string {
+  return process.env.UPLOAD_DIR?.trim()
+    ? path.resolve(process.cwd(), process.env.UPLOAD_DIR.trim())
+    : path.join(process.cwd(), 'storage', 'documents');
+}
+
+// Grava um PDF no diretório de uploads e devolve o caminho salvo no banco
+async function savePdf(internshipId: string, documentType: string, pdf: Buffer): Promise<string> {
+  const uploadsDir = getUploadsDir();
+  await fs.mkdir(uploadsDir, { recursive: true });
+
+  const filename = `${internshipId}_${documentType}_${Date.now()}.pdf`;
+  await fs.writeFile(path.join(uploadsDir, filename), pdf);
+
+  return `/uploads/documents/${filename}`;
+}
+
+// PDF genérico: só como reserva, quando não dá para gerar o documento
 async function copyExamplePdf(internshipId: string, documentType: string): Promise<string | null> {
   try {
     const samplePdfPath = path.join(process.cwd(), 'public/templates/sample-document.pdf');
-    // Mesma regra de src/lib/file-upload.ts (getUploadDir): fora de public/
-    const uploadsDir = process.env.UPLOAD_DIR?.trim()
-      ? path.resolve(process.cwd(), process.env.UPLOAD_DIR.trim())
-      : path.join(process.cwd(), 'storage', 'documents');
-
-    // Verificar se o arquivo de exemplo existe
-    try {
-      await fs.access(samplePdfPath);
-    } catch {
-      console.warn('⚠️  PDF de exemplo não encontrado em:', samplePdfPath);
-      return null;
-    }
-
-    // Garantir que o diretório de uploads existe
-    await fs.mkdir(uploadsDir, { recursive: true });
-
-    // Gerar nome único para o arquivo
-    const timestamp = Date.now();
-    const filename = `${internshipId}_${documentType}_${timestamp}.pdf`;
-    const destPath = path.join(uploadsDir, filename);
-
-    // Copiar arquivo
-    await fs.copyFile(samplePdfPath, destPath);
-
-    // Retornar caminho relativo para armazenar no banco
-    return `/uploads/documents/${filename}`;
+    return await savePdf(internshipId, documentType, await fs.readFile(samplePdfPath));
   } catch (error) {
     console.error('❌ Erro ao copiar PDF de exemplo:', error);
     return null;
   }
+}
+
+// TCE + PAE gerado pelo próprio sistema, com os dados do estágio (mesmo fluxo do "Baixar PDF oficial").
+// No Agente Integrador, simula o TCE que o agente emitiria (o tipo sai como "Agente Integrador").
+async function generateTcePdf(internshipId: string, documentType = 'SIGNED_CONTRACT'): Promise<string | null> {
+  try {
+    const internship = await prisma.internship.findUniqueOrThrow({
+      where: { id: internshipId },
+      include: { student: { include: { user: { select: { email: true } } } } },
+    });
+    const courses = await prisma.availableCourse.findMany({ select: { code: true, name: true } });
+    const courseNameMap = Object.fromEntries(courses.map((course) => [course.code, course.name]));
+
+    const templateData = await buildTceTemplateData(internship, courseNameMap);
+    const docxBuffer = await generateTceDocxBuffer(templateData);
+    const pdf = await convertDocxBufferToPdf(docxBuffer, buildTceFileBaseName(internship.student.name));
+
+    return await savePdf(internshipId, documentType, pdf);
+  } catch (error) {
+    console.warn('⚠️  Não foi possível gerar o TCE (LibreOffice instalado?). Usando o PDF de exemplo.', error);
+    return copyExamplePdf(internshipId, documentType);
+  }
+}
+
+// Modelos oficiais do sistema em PDF (relatório periódico, TRE e RFE), convertidos uma vez
+const OFFICIAL_TEMPLATES: Record<string, string> = {
+  PERIODIC_REPORT: 'public/templates/modelo-relatorio-periodico.docx',
+  TRE: 'public/templates/tre-template.docx',
+  RFE: 'public/templates/rfe-orientacoes.pdf',
+};
+const officialTemplatePdfCache = new Map<string, Buffer>();
+
+async function copyOfficialTemplatePdf(internshipId: string, documentType: string): Promise<string | null> {
+  try {
+    let pdf = officialTemplatePdfCache.get(documentType);
+    if (!pdf) {
+      const templatePath = path.join(process.cwd(), OFFICIAL_TEMPLATES[documentType]);
+      const file = await fs.readFile(templatePath);
+      pdf = templatePath.endsWith('.pdf')
+        ? file
+        : await convertDocxBufferToPdf(file, documentType.toLowerCase());
+      officialTemplatePdfCache.set(documentType, pdf);
+    }
+    return await savePdf(internshipId, documentType, pdf);
+  } catch (error) {
+    console.warn(`⚠️  Não foi possível usar o modelo oficial de ${documentType}. Usando o PDF de exemplo.`, error);
+    return copyExamplePdf(internshipId, documentType);
+  }
+}
+
+// Seguro informado pela Agência na aprovação (dados fictícios)
+function insuranceData(startDate: string, endDate: string) {
+  return {
+    insuranceCompany: 'Segura Mais Seguros S.A.',
+    insuranceCompanyCnpj: '61198164000160',
+    insurancePolicyNumber: 'AP-2026-004512',
+    insuranceStartDate: new Date(startDate),
+    insuranceEndDate: new Date(endDate),
+  };
 }
 
 async function main() {
@@ -69,6 +127,7 @@ async function main() {
   const autoCloseNote = 'Fechada automaticamente apos 7 dias em rejeitada sem correcoes.';
 
   // Limpar dados existentes
+  await prisma.notification.deleteMany({});
   await prisma.document.deleteMany({});
   await prisma.internship.deleteMany({});
   await prisma.jobVacancy.deleteMany({});
@@ -267,6 +326,50 @@ async function main() {
         create: {
           name: 'Larissa Monteiro Dias',
           matricula: '20241012',
+        },
+      },
+    },
+  });
+
+  // 14. Estudante com estágio DIRETO APROVADO, aguardando TCE/PAE assinados (gera o TCE oficial)
+  const student13 = await prisma.user.create({
+    data: {
+      email: 'fernanda.rocha@estudante.iff.edu.br',
+      password: defaultPassword,
+      role: Role.STUDENT,
+      studentProfile: {
+        create: {
+          name: 'Fernanda Rocha Lima',
+          matricula: '20241013',
+        },
+      },
+    },
+  });
+
+  // 15 e 16. Estudantes SEM estágio (para mostrar "Solicitar Novo Estágio")
+  await prisma.user.create({
+    data: {
+      email: 'rafael.souza@estudante.iff.edu.br',
+      password: defaultPassword,
+      role: Role.STUDENT,
+      studentProfile: {
+        create: {
+          name: 'Rafael Souza Martins',
+          matricula: '20241014',
+        },
+      },
+    },
+  });
+
+  await prisma.user.create({
+    data: {
+      email: 'camila.duarte@estudante.iff.edu.br',
+      password: defaultPassword,
+      role: Role.STUDENT,
+      studentProfile: {
+        create: {
+          name: 'Camila Duarte Freitas',
+          matricula: '20241015',
         },
       },
     },
@@ -609,10 +712,11 @@ async function main() {
     prisma.student.findUnique({ where: { userId: student10.id } }),
     prisma.student.findUnique({ where: { userId: student11.id } }),
     prisma.student.findUnique({ where: { userId: student12.id } }),
+    prisma.student.findUnique({ where: { userId: student13.id } }),
   ]);
 
   const [profile1, profile2, profile3, profile4, profile5, profile6, profile7] = profiles;
-  const [profile8, profile9, profile10, profile11, profile12] = profiles2;
+  const [profile8, profile9, profile10, profile11, profile12, profile13] = profiles2;
 
   // Estágio 1: EM ANÁLISE (João)
   if (profile1) {
@@ -708,7 +812,7 @@ async function main() {
     });
 
     // Copiar PDF de exemplo para o documento
-    const tcePdfPath = await copyExamplePdf(internship.id, 'TCE');
+    const tcePdfPath = await generateTcePdf(internship.id, 'TCE');
 
     await prisma.document.create({
       data: { type: 'TCE', status: 'APPROVED', internshipId: internship.id, fileUrl: tcePdfPath },
@@ -758,11 +862,13 @@ async function main() {
         internshipSector: 'Desenvolvimento Backend',
         technicalActivities: 'Desenvolvimento de APIs REST, integração com bancos de dados.',
         insuranceRequired: false,
+        ...insuranceData('2026-06-15', '2027-06-14'),
+        approvedAt: new Date('2026-06-01'),
       },
     });
 
     // Copiar PDF de exemplo para o documento
-    const contractPdfPath = await copyExamplePdf(internship.id, 'SIGNED_CONTRACT');
+    const contractPdfPath = await generateTcePdf(internship.id);
 
     await prisma.document.create({
       data: { type: 'SIGNED_CONTRACT', status: 'APPROVED', internshipId: internship.id, fileUrl: contractPdfPath },
@@ -812,17 +918,21 @@ async function main() {
         internshipSector: 'Análises Laboratoriais',
         technicalActivities: 'Realização de análises químicas, controle de qualidade.',
         insuranceRequired: false,
+        ...insuranceData('2024-03-01', '2025-02-28'),
+        approvedAt: new Date('2024-02-15'),
       },
     });
 
     // Copiar PDFs de exemplo para os documentos
-    const contractPdfPath4 = await copyExamplePdf(internship.id, 'SIGNED_CONTRACT');
-    const trePdfPath = await copyExamplePdf(internship.id, 'TRE');
-    const rfePdfPath = await copyExamplePdf(internship.id, 'RFE');
+    const contractPdfPath4 = await generateTcePdf(internship.id);
+    const reportPdfPath4 = await copyOfficialTemplatePdf(internship.id, 'PERIODIC_REPORT');
+    const trePdfPath = await copyOfficialTemplatePdf(internship.id, 'TRE');
+    const rfePdfPath = await copyOfficialTemplatePdf(internship.id, 'RFE');
 
     await prisma.document.createMany({
       data: [
         { type: 'SIGNED_CONTRACT', status: 'APPROVED', internshipId: internship.id, fileUrl: contractPdfPath4 },
+        { type: 'PERIODIC_REPORT', status: 'APPROVED', internshipId: internship.id, fileUrl: reportPdfPath4 },
         { type: 'TRE', status: 'APPROVED', internshipId: internship.id, fileUrl: trePdfPath },
         { type: 'RFE', status: 'APPROVED', internshipId: internship.id, fileUrl: rfePdfPath },
       ],
@@ -968,11 +1078,13 @@ async function main() {
         internshipSector: 'Infraestrutura e Redes',
         technicalActivities: 'Manutenção de servidores, configuração de redes, suporte técnico.',
         insuranceRequired: false,
+        ...insuranceData('2026-05-11', '2026-11-27'),
+        approvedAt: new Date('2026-04-28'),
       },
     });
 
     // Contrato aprovado, mas SEM TRE e RFE (para testar o fluxo de upload)
-    const contractPdfPath7 = await copyExamplePdf(internship.id, 'SIGNED_CONTRACT');
+    const contractPdfPath7 = await generateTcePdf(internship.id);
 
     await prisma.document.create({
       data: { type: 'SIGNED_CONTRACT', status: 'APPROVED', internshipId: internship.id, fileUrl: contractPdfPath7 },
@@ -1033,7 +1145,7 @@ async function main() {
       data: {
         studentId: profile9.id,
         status: 'IN_ANALYSIS',
-        type: 'DIRECT',
+        type: 'INTEGRATOR',
         studentGender: 'MALE',
         studentAddressStreet: 'Av. Sete de Setembro',
         studentAddressNumber: '310',
@@ -1073,7 +1185,7 @@ async function main() {
       },
     });
 
-    const tcePdfPath9 = await copyExamplePdf(internship9.id, 'TCE');
+    const tcePdfPath9 = await generateTcePdf(internship9.id, 'TCE');
     await prisma.document.create({
       data: { type: 'TCE', status: 'PENDING_ANALYSIS', internshipId: internship9.id, fileUrl: tcePdfPath9 },
     });
@@ -1122,6 +1234,8 @@ async function main() {
         internshipSector: 'Controle de Qualidade',
         technicalActivities: 'Análises laboratoriais, emissão de certificados de qualidade.',
         insuranceRequired: false,
+        ...insuranceData('2026-01-05', '2027-01-04'),
+        approvedAt: new Date('2025-12-15'),
         internshipExtensionRequested: true,
         internshipExtensionRequestedAt: new Date('2026-11-20'),
         internshipExtensionReason: 'A estudante tem desempenho excelente e o projeto ainda não foi concluído. Solicitamos prorrogação por mais 6 meses.',
@@ -1130,8 +1244,8 @@ async function main() {
       },
     });
 
-    const contractPdfPath10 = await copyExamplePdf(internship10.id, 'SIGNED_CONTRACT');
-    const reportPdfPath10 = await copyExamplePdf(internship10.id, 'PERIODIC_REPORT');
+    const contractPdfPath10 = await generateTcePdf(internship10.id);
+    const reportPdfPath10 = await copyOfficialTemplatePdf(internship10.id, 'PERIODIC_REPORT');
     await prisma.document.createMany({
       data: [
         { type: 'SIGNED_CONTRACT', status: 'APPROVED', internshipId: internship10.id, fileUrl: contractPdfPath10 },
@@ -1187,7 +1301,7 @@ async function main() {
       },
     });
 
-    const tcePdfPath11 = await copyExamplePdf(internship11.id, 'TCE');
+    const tcePdfPath11 = await generateTcePdf(internship11.id, 'TCE');
     await prisma.document.create({
       data: { type: 'TCE', status: 'APPROVED', internshipId: internship11.id, fileUrl: tcePdfPath11 },
     });
@@ -1236,19 +1350,70 @@ async function main() {
         internshipSector: 'Ciência de Dados',
         technicalActivities: 'Análise exploratória de dados, criação de modelos preditivos.',
         insuranceRequired: false,
+        ...insuranceData('2026-02-02', '2027-02-01'),
+        approvedAt: new Date('2026-01-20'),
         earlyTerminationRequested: true,
         earlyTerminationRequestedAt: new Date('2026-11-24'),
         earlyTerminationReason: 'A estudante foi aprovada em programa de intercâmbio internacional e precisa encerrar o estágio.',
       },
     });
 
-    const contractPdfPath12 = await copyExamplePdf(internship12.id, 'SIGNED_CONTRACT');
-    const reportPdfPath12 = await copyExamplePdf(internship12.id, 'PERIODIC_REPORT');
+    const contractPdfPath12 = await generateTcePdf(internship12.id);
+    const reportPdfPath12 = await copyOfficialTemplatePdf(internship12.id, 'PERIODIC_REPORT');
     await prisma.document.createMany({
       data: [
         { type: 'SIGNED_CONTRACT', status: 'APPROVED', internshipId: internship12.id, fileUrl: contractPdfPath12 },
         { type: 'PERIODIC_REPORT', status: 'APPROVED', internshipId: internship12.id, fileUrl: reportPdfPath12 },
       ],
+    });
+  }
+
+  // Estágio 13: DIRETO APROVADO aguardando TCE/PAE assinados (Fernanda)
+  if (profile13) {
+    await prisma.internship.create({
+      data: {
+        studentId: profile13.id,
+        status: 'APPROVED',
+        type: 'DIRECT',
+        studentGender: 'FEMALE',
+        studentAddressStreet: 'Rua Dez de Maio',
+        studentAddressNumber: '410',
+        studentAddressDistrict: 'Centro',
+        studentAddressCityState: 'Itaperuna/RJ',
+        studentAddressCep: '28300-020',
+        studentPhone: '(22) 99812-3344',
+        studentCpf: '99900011122',
+        studentCourse: 'BSI',
+        studentCoursePeriod: '5º período',
+        studentSchoolYear: '2026',
+        companyName: 'TechCorp Soluções Ltda',
+        companyCnpj: '12345678000190',
+        companyRepresentativeName: 'Marcelo Andrade',
+        companyRepresentativeRole: 'Gerente de Tecnologia',
+        companyAddressStreet: 'Av. Presidente Dutra',
+        companyAddressNumber: '1200',
+        companyAddressDistrict: 'Cidade Nova',
+        companyAddressCityState: 'Itaperuna/RJ',
+        companyAddressCep: '28300-000',
+        companyEmail: 'rh@techcorp.com.br',
+        companyPhone: '(22) 3822-4500',
+        modality: 'PRESENCIAL',
+        startDate: new Date('2026-12-14'),
+        endDate: new Date('2027-12-13'),
+        weeklyHours: 30,
+        dailyHours: '08:00 às 14:00',
+        monthlyGrant: 1100.0,
+        transportationGrant: 180.0,
+        advisorProfessorName: 'Prof. Dr. Carlos Eduardo Silva',
+        advisorProfessorId: 'SIAPE123456',
+        supervisorName: 'Juliana Pereira',
+        supervisorRole: 'Desenvolvedora Sênior',
+        internshipSector: 'Desenvolvimento Web',
+        technicalActivities: 'Desenvolvimento de telas em React, criação de APIs e testes automatizados.',
+        insuranceRequired: false,
+        ...insuranceData('2026-12-14', '2027-12-13'),
+        approvedAt: new Date('2026-11-30'),
+      },
     });
   }
 
@@ -1271,6 +1436,9 @@ async function main() {
   console.log('   🔟  isabela.santos@estudante.iff.edu.br - EM ANDAMENTO (extensão solicitada)');
   console.log('   1️⃣1️⃣  matheus.cardoso@estudante.iff.edu.br - APROVADO (integrador)');
   console.log('   1️⃣2️⃣  larissa.monteiro@estudante.iff.edu.br - EM ANDAMENTO (rescisão solicitada)');
+  console.log('   1️⃣3️⃣  fernanda.rocha@estudante.iff.edu.br - APROVADO direto (baixar TCE oficial)');
+  console.log('   1️⃣4️⃣  rafael.souza@estudante.iff.edu.br - SEM ESTÁGIO (demo)');
+  console.log('   1️⃣5️⃣  camila.duarte@estudante.iff.edu.br - SEM ESTÁGIO (ensaio)');
   console.log('\n🏢 EMPRESAS:');
   console.log('   📧 rh@techcorp.com.br');
   console.log('   📧 contato@agrosul.com.br');
