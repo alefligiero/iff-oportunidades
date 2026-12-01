@@ -1,11 +1,14 @@
-import { PrismaClient, Role, VacancyType, VacancyStatus, VacancyModality } from '@prisma/client';
+import { DocumentStatus, DocumentType, InternshipStatus, Prisma, PrismaClient, Role, VacancyType, VacancyStatus, VacancyModality } from '@prisma/client';
 import bcrypt from 'bcrypt';
 import fs from 'fs/promises';
 import path from 'path';
 import {
+  buildTceAddendumFileBaseName,
+  buildTceAddendumTemplateData,
   buildTceFileBaseName,
   buildTceTemplateData,
   convertDocxBufferToPdf,
+  generateTceAddendumDocxBuffer,
   generateTceDocxBuffer,
 } from '../src/lib/tce-document';
 
@@ -81,6 +84,8 @@ const OFFICIAL_TEMPLATES: Record<string, string> = {
   PERIODIC_REPORT: 'public/templates/modelo-relatorio-periodico.docx',
   TRE: 'public/templates/tre-template.docx',
   RFE: 'public/templates/rfe-orientacoes.pdf',
+  PARECER_AVALIATIVO: 'public/templates/parecer-avaliativo-template.docx',
+  TERMINATION_TERM: 'public/templates/termination-term-template.docx',
 };
 const officialTemplatePdfCache = new Map<string, Buffer>();
 
@@ -101,6 +106,342 @@ async function copyOfficialTemplatePdf(internshipId: string, documentType: strin
     return copyExamplePdf(internshipId, documentType);
   }
 }
+
+// PDF simples de uma página (Helvetica), para documentos que vêm de fora do sistema
+function buildSimplePdf(title: string, lines: string[]): Buffer {
+  const esc = (text: string) => text.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
+  const body = [
+    `BT /F1 16 Tf 72 770 Td (${esc(title)}) Tj /F1 11 Tf`,
+    ...lines.map((line, index) => `0 ${index === 0 ? -36 : -18} Td (${esc(line)}) Tj`),
+    'ET',
+  ].join('\n');
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+    `<< /Length ${Buffer.byteLength(body, 'latin1')} >>\nstream\n${body}\nendstream`,
+  ];
+  let pdf = '%PDF-1.4\n';
+  const offsets: number[] = [];
+  objects.forEach((object, index) => {
+    offsets.push(Buffer.byteLength(pdf, 'latin1'));
+    pdf += `${index + 1} 0 obj\n${object}\nendobj\n`;
+  });
+  const xrefOffset = Buffer.byteLength(pdf, 'latin1');
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  pdf += offsets.map((offset) => `${String(offset).padStart(10, '0')} 00000 n \n`).join('');
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+  return Buffer.from(pdf, 'latin1');
+}
+
+async function loadInternshipForDocuments(internshipId: string) {
+  return prisma.internship.findUniqueOrThrow({
+    where: { id: internshipId },
+    include: { student: { include: { user: { select: { email: true } } } } },
+  });
+}
+
+const formatSeedDate = (date: Date | null) => (date ? date.toISOString().slice(0, 10).split('-').reverse().join('/') : '');
+
+// TCE Aditivo gerado pelo sistema (mesmo fluxo do download do termo de prorrogação)
+async function generateAddendumPdf(internshipId: string): Promise<string | null> {
+  try {
+    const internship = await loadInternshipForDocuments(internshipId);
+    const courses = await prisma.availableCourse.findMany({ select: { code: true, name: true } });
+    const courseNameMap = Object.fromEntries(courses.map((course) => [course.code, course.name]));
+    const templateData = await buildTceAddendumTemplateData(internship, courseNameMap);
+    const docxBuffer = await generateTceAddendumDocxBuffer(templateData);
+    const pdf = await convertDocxBufferToPdf(docxBuffer, buildTceAddendumFileBaseName(internship.student.name));
+    return await savePdf(internshipId, 'EXTENSION_TERM', pdf);
+  } catch (error) {
+    console.warn('⚠️  Não foi possível gerar o TCE Aditivo. Usando o PDF de exemplo.', error);
+    return copyExamplePdf(internshipId, 'EXTENSION_TERM');
+  }
+}
+
+// Comprovante de seguro (vem da empresa) e Declaração Final (enviada pela Agência): simulados
+async function generateSimulatedPdf(internshipId: string, documentType: 'LIFE_INSURANCE' | 'FINAL_DECLARATION') {
+  const internship = await loadInternshipForDocuments(internshipId);
+  const period = `${formatSeedDate(internship.startDate)} a ${formatSeedDate(internship.endDate)}`;
+  const pdf = documentType === 'LIFE_INSURANCE'
+    ? buildSimplePdf('Comprovante de Seguro de Vida (simulado)', [
+        `Segurado: ${internship.student.name}`,
+        `Seguradora: ${internship.insuranceCompany ?? ''}`,
+        `Apólice: ${internship.insurancePolicyNumber ?? ''}`,
+        `Vigência: ${period}`,
+        `Estipulante: ${internship.companyName}`,
+      ])
+    : buildSimplePdf('Declaração de Realização de Estágio', [
+        'Instituto Federal Fluminense - Campus Itaperuna - Agência de Oportunidades',
+        `Declaramos que ${internship.student.name}, matrícula ${internship.student.matricula},`,
+        `realizou estágio não obrigatório na empresa ${internship.companyName},`,
+        `no período de ${period}, com carga horária de ${internship.weeklyHours}h semanais.`,
+        'Documento simulado para demonstração do sistema.',
+      ]);
+  return savePdf(internshipId, documentType, pdf);
+}
+
+// Arquivo de cada tipo de documento: gerado pelo sistema, modelo oficial ou simulado
+async function documentFile(internshipId: string, documentType: string): Promise<string | null> {
+  switch (documentType) {
+    case 'SIGNED_CONTRACT':
+      return generateTcePdf(internshipId);
+    case 'TCE':
+      return generateTcePdf(internshipId, 'TCE');
+    case 'EXTENSION_TERM':
+      return generateAddendumPdf(internshipId);
+    case 'LIFE_INSURANCE':
+    case 'FINAL_DECLARATION':
+      return generateSimulatedPdf(internshipId, documentType);
+    default:
+      return copyOfficialTemplatePdf(internshipId, documentType);
+  }
+}
+
+// Base dos estágios de demonstração de status/substatus (dados fictícios)
+const SCENARIO_BASE = {
+  type: 'DIRECT' as const,
+  studentAddressStreet: 'Rua Coronel Ferreira',
+  studentAddressNumber: '75',
+  studentAddressDistrict: 'Centro',
+  studentAddressCityState: 'Itaperuna/RJ',
+  studentAddressCep: '28300-030',
+  studentPhone: '(22) 99700-1000',
+  studentCpf: '10020030040',
+  studentCourse: 'BSI',
+  studentCoursePeriod: '6º período',
+  studentSchoolYear: '2026',
+  companyName: 'Nuvem Azul Tecnologia Ltda',
+  companyCnpj: '45678901000123',
+  companyRepresentativeName: 'Renata Guimarães',
+  companyRepresentativeRole: 'Diretora de Operações',
+  companyAddressStreet: 'Rua Major Porphirio Henriques',
+  companyAddressNumber: '300',
+  companyAddressDistrict: 'Centro',
+  companyAddressCityState: 'Itaperuna/RJ',
+  companyAddressCep: '28300-010',
+  companyEmail: 'rh@nuvemazul.com.br',
+  companyPhone: '(22) 3824-7700',
+  modality: 'PRESENCIAL' as const,
+  weeklyHours: 20,
+  dailyHours: '13:00 às 17:00',
+  monthlyGrant: 900.0,
+  transportationGrant: 150.0,
+  advisorProfessorName: 'Prof. Dr. Carlos Eduardo Silva',
+  advisorProfessorId: 'SIAPE123456',
+  supervisorName: 'Thales Moura',
+  supervisorRole: 'Analista de Sistemas',
+  internshipSector: 'Desenvolvimento de Software',
+  technicalActivities: 'Desenvolvimento de funcionalidades web, testes e documentação.',
+  insuranceRequired: false,
+};
+
+type ScenarioDocument = [DocumentType, DocumentStatus];
+
+interface Scenario {
+  email: string;
+  name: string;
+  matricula: string;
+  gender: 'MALE' | 'FEMALE';
+  label: string;
+  status: InternshipStatus;
+  startDate: string;
+  endDate: string;
+  approvedAt?: string;
+  documents: ScenarioDocument[];
+  data?: Partial<Prisma.InternshipUncheckedCreateInput>;
+}
+
+async function createScenario(scenario: Scenario, passwordHash: string) {
+  const user = await prisma.user.create({
+    data: {
+      email: scenario.email,
+      password: passwordHash,
+      role: Role.STUDENT,
+      studentProfile: { create: { name: scenario.name, matricula: scenario.matricula } },
+    },
+    include: { studentProfile: true },
+  });
+
+  const internship = await prisma.internship.create({
+    data: {
+      ...SCENARIO_BASE,
+      studentId: user.studentProfile!.id,
+      studentGender: scenario.gender,
+      status: scenario.status,
+      startDate: new Date(scenario.startDate),
+      endDate: new Date(scenario.endDate),
+      ...insuranceData(scenario.startDate, scenario.endDate),
+      approvedAt: scenario.approvedAt ? new Date(scenario.approvedAt) : null,
+      ...scenario.data,
+    },
+  });
+
+  for (const [type, status] of scenario.documents) {
+    const fileUrl = await documentFile(internship.id, type);
+    await prisma.document.create({ data: { type, status, internshipId: internship.id, fileUrl } });
+  }
+}
+
+const APPROVED_DOC = DocumentStatus.APPROVED;
+const PENDING_DOC = DocumentStatus.PENDING_ANALYSIS;
+
+// Um estágio para cada substatus exibido pelo sistema (ver src/lib/internship-substatus.ts)
+const STATUS_SCENARIOS: Scenario[] = [
+  {
+    email: 'beatriz.nogueira@estudante.iff.edu.br', name: 'Beatriz Nogueira Alves', matricula: '20241016', gender: 'FEMALE',
+    label: 'APROVADO - TCE/PAE em análise', status: InternshipStatus.APPROVED,
+    startDate: '2026-12-21', endDate: '2027-06-21', approvedAt: '2026-11-26',
+    documents: [[DocumentType.SIGNED_CONTRACT, PENDING_DOC]],
+  },
+  {
+    email: 'diego.ramos@estudante.iff.edu.br', name: 'Diego Ramos Teixeira', matricula: '20241017', gender: 'MALE',
+    label: 'APROVADO - Aguardando data de início', status: InternshipStatus.APPROVED,
+    startDate: '2027-01-04', endDate: '2027-07-04', approvedAt: '2026-11-20',
+    documents: [[DocumentType.SIGNED_CONTRACT, APPROVED_DOC]],
+  },
+  {
+    email: 'eduarda.pinto@estudante.iff.edu.br', name: 'Eduarda Pinto Moraes', matricula: '20241018', gender: 'FEMALE',
+    label: 'APROVADO - Pronto para iniciar', status: InternshipStatus.APPROVED,
+    startDate: '2026-12-01', endDate: '2027-06-01', approvedAt: '2026-11-18',
+    documents: [[DocumentType.SIGNED_CONTRACT, APPROVED_DOC]],
+  },
+  {
+    email: 'felipe.cunha@estudante.iff.edu.br', name: 'Felipe Cunha Barros', matricula: '20241019', gender: 'MALE',
+    label: 'APROVADO - Aguardando Seguro (seguro exigido)', status: InternshipStatus.APPROVED,
+    startDate: '2027-01-11', endDate: '2027-07-11', approvedAt: '2026-11-27',
+    documents: [[DocumentType.SIGNED_CONTRACT, APPROVED_DOC]],
+    data: { insuranceRequired: true },
+  },
+  {
+    email: 'gabriela.lopes@estudante.iff.edu.br', name: 'Gabriela Lopes Vieira', matricula: '20241020', gender: 'FEMALE',
+    label: 'APROVADO - Seguro em análise (seguro exigido)', status: InternshipStatus.APPROVED,
+    startDate: '2027-01-11', endDate: '2027-07-11', approvedAt: '2026-11-27',
+    documents: [[DocumentType.SIGNED_CONTRACT, APPROVED_DOC], [DocumentType.LIFE_INSURANCE, PENDING_DOC]],
+    data: { insuranceRequired: true },
+  },
+  {
+    email: 'henrique.dias@estudante.iff.edu.br', name: 'Henrique Dias Campos', matricula: '20241021', gender: 'MALE',
+    label: 'APROVADO - Documentos em análise (seguro exigido)', status: InternshipStatus.APPROVED,
+    startDate: '2027-01-18', endDate: '2027-07-18', approvedAt: '2026-11-28',
+    documents: [[DocumentType.SIGNED_CONTRACT, PENDING_DOC], [DocumentType.LIFE_INSURANCE, PENDING_DOC]],
+    data: { insuranceRequired: true },
+  },
+  {
+    email: 'igor.mendes@estudante.iff.edu.br', name: 'Igor Mendes Farias', matricula: '20241022', gender: 'MALE',
+    label: 'EM ANDAMENTO - Relatório em análise', status: InternshipStatus.IN_PROGRESS,
+    startDate: '2026-05-04', endDate: '2027-05-03', approvedAt: '2026-04-20',
+    documents: [[DocumentType.SIGNED_CONTRACT, APPROVED_DOC], [DocumentType.PERIODIC_REPORT, PENDING_DOC]],
+  },
+  {
+    email: 'julia.castro@estudante.iff.edu.br', name: 'Júlia Castro Ribeiro', matricula: '20241023', gender: 'FEMALE',
+    label: 'EM ANDAMENTO - Aguardando Termo Aditivo', status: InternshipStatus.IN_PROGRESS,
+    startDate: '2026-01-12', endDate: '2027-01-11', approvedAt: '2025-12-22',
+    documents: [[DocumentType.SIGNED_CONTRACT, APPROVED_DOC], [DocumentType.PERIODIC_REPORT, APPROVED_DOC]],
+    data: {
+      internshipExtensionApproved: true,
+      internshipExtensionRequestedAt: new Date('2026-11-16'),
+      internshipExtensionHandledAt: new Date('2026-11-27'),
+      internshipExtensionReason: 'Projeto em andamento; a empresa quer manter a estagiária por mais 6 meses.',
+      internshipExtensionStartDate: new Date('2027-01-12'),
+      internshipExtensionEndDate: new Date('2027-07-11'),
+    },
+  },
+  {
+    email: 'kevin.araujo@estudante.iff.edu.br', name: 'Kevin Araújo Matos', matricula: '20241024', gender: 'MALE',
+    label: 'EM ANDAMENTO - Termo Aditivo em análise', status: InternshipStatus.IN_PROGRESS,
+    startDate: '2026-01-12', endDate: '2027-01-11', approvedAt: '2025-12-22',
+    documents: [
+      [DocumentType.SIGNED_CONTRACT, APPROVED_DOC],
+      [DocumentType.PERIODIC_REPORT, APPROVED_DOC],
+      [DocumentType.EXTENSION_TERM, PENDING_DOC],
+    ],
+    data: {
+      internshipExtensionApproved: true,
+      internshipExtensionRequestedAt: new Date('2026-11-10'),
+      internshipExtensionHandledAt: new Date('2026-11-20'),
+      internshipExtensionReason: 'Bom desempenho; prorrogação por mais 6 meses.',
+      internshipExtensionStartDate: new Date('2027-01-12'),
+      internshipExtensionEndDate: new Date('2027-07-11'),
+    },
+  },
+  {
+    email: 'leticia.moreira@estudante.iff.edu.br', name: 'Letícia Moreira Prado', matricula: '20241025', gender: 'FEMALE',
+    label: 'EM ANDAMENTO - Prorrogação efetivada', status: InternshipStatus.IN_PROGRESS,
+    startDate: '2025-12-08', endDate: '2027-06-07', approvedAt: '2025-11-24',
+    documents: [
+      [DocumentType.SIGNED_CONTRACT, APPROVED_DOC],
+      [DocumentType.PERIODIC_REPORT, APPROVED_DOC],
+      [DocumentType.EXTENSION_TERM, APPROVED_DOC],
+    ],
+    data: {
+      internshipExtensionApproved: true,
+      internshipExtensionRequestedAt: new Date('2026-10-20'),
+      internshipExtensionHandledAt: new Date('2026-10-27'),
+      internshipExtensionReason: 'Projeto estendido pela empresa.',
+      internshipExtensionStartDate: new Date('2026-12-08'),
+      internshipExtensionEndDate: new Date('2027-06-07'),
+    },
+  },
+  {
+    email: 'marcos.rocha@estudante.iff.edu.br', name: 'Marcos Vinícius Rocha', matricula: '20241026', gender: 'MALE',
+    label: 'FINALIZADO - Aguardando Parecer Avaliativo', status: InternshipStatus.FINISHED,
+    startDate: '2026-04-06', endDate: '2026-10-06', approvedAt: '2026-03-23',
+    documents: [[DocumentType.SIGNED_CONTRACT, APPROVED_DOC], [DocumentType.TRE, APPROVED_DOC], [DocumentType.RFE, APPROVED_DOC]],
+  },
+  {
+    email: 'natalia.freire@estudante.iff.edu.br', name: 'Natália Freire Gomes', matricula: '20241027', gender: 'FEMALE',
+    label: 'FINALIZADO - Parecer Avaliativo em análise', status: InternshipStatus.FINISHED,
+    startDate: '2026-04-06', endDate: '2026-10-06', approvedAt: '2026-03-23',
+    documents: [
+      [DocumentType.SIGNED_CONTRACT, APPROVED_DOC],
+      [DocumentType.TRE, APPROVED_DOC],
+      [DocumentType.RFE, APPROVED_DOC],
+      [DocumentType.PARECER_AVALIATIVO, PENDING_DOC],
+    ],
+  },
+  {
+    email: 'otavio.prates@estudante.iff.edu.br', name: 'Otávio Prates Lima', matricula: '20241028', gender: 'MALE',
+    label: 'FINALIZADO - Documentos finais em análise', status: InternshipStatus.FINISHED,
+    startDate: '2026-05-04', endDate: '2026-11-04', approvedAt: '2026-04-20',
+    documents: [
+      [DocumentType.SIGNED_CONTRACT, APPROVED_DOC],
+      [DocumentType.TRE, PENDING_DOC],
+      [DocumentType.RFE, PENDING_DOC],
+      [DocumentType.PARECER_AVALIATIVO, PENDING_DOC],
+    ],
+  },
+  {
+    email: 'paula.siqueira@estudante.iff.edu.br', name: 'Paula Siqueira Nunes', matricula: '20241029', gender: 'FEMALE',
+    label: 'FINALIZADO - Aguardando Declaração Final', status: InternshipStatus.FINISHED,
+    startDate: '2026-03-02', endDate: '2026-09-02', approvedAt: '2026-02-16',
+    documents: [
+      [DocumentType.SIGNED_CONTRACT, APPROVED_DOC],
+      [DocumentType.TRE, APPROVED_DOC],
+      [DocumentType.RFE, APPROVED_DOC],
+      [DocumentType.PARECER_AVALIATIVO, APPROVED_DOC],
+    ],
+  },
+  {
+    email: 'renan.batista@estudante.iff.edu.br', name: 'Renan Batista Costa', matricula: '20241030', gender: 'MALE',
+    label: 'FINALIZADO (encerramento antecipado) - Aguardando Termo de Cancelamento', status: InternshipStatus.FINISHED,
+    startDate: '2026-03-02', endDate: '2027-03-01', approvedAt: '2026-02-16',
+    documents: [
+      [DocumentType.SIGNED_CONTRACT, APPROVED_DOC],
+      [DocumentType.PERIODIC_REPORT, APPROVED_DOC],
+      [DocumentType.TRE, APPROVED_DOC],
+      [DocumentType.RFE, APPROVED_DOC],
+      [DocumentType.PARECER_AVALIATIVO, APPROVED_DOC],
+    ],
+    data: {
+      earlyTerminationApproved: true,
+      earlyTerminationRequestedAt: new Date('2026-10-15'),
+      earlyTerminationHandledAt: new Date('2026-10-20'),
+      earlyTerminationReason: 'O estudante foi efetivado em outra empresa.',
+    },
+  },
+];
 
 // Seguro informado pela Agência na aprovação (dados fictícios)
 function insuranceData(startDate: string, endDate: string) {
@@ -691,6 +1032,39 @@ async function main() {
           softSkills: 'Foco em resultados, autonomia',
           technicalSkills: 'Python, Git, APIs',
         },
+        {
+          title: 'Estágio em Análise de Dados Logísticos',
+          description: 'Apoio na análise de dados de entregas e estoque.',
+          type: VacancyType.INTERNSHIP,
+          status: VacancyStatus.PENDING_APPROVAL,
+          companyId: company4.companyProfile.id,
+          remuneration: 900,
+          workload: 20,
+          benefits: 'Auxílio transporte',
+          contactInfo: 'jobs@brisklog.com.br',
+          eligibleCourses: [Course.BSI],
+          minPeriod: 3,
+          modality: VacancyModality.HIBRIDO,
+          responsibilities: 'Montar relatórios e painéis de indicadores.',
+          softSkills: 'Organização, curiosidade',
+          technicalSkills: 'SQL, Excel, Power BI',
+        },
+        {
+          title: 'Estágio em Suporte de TI',
+          description: 'Atendimento a usuários internos.',
+          type: VacancyType.INTERNSHIP,
+          status: VacancyStatus.REJECTED,
+          companyId: company4.companyProfile.id,
+          remuneration: 500,
+          workload: 35,
+          contactInfo: 'jobs@brisklog.com.br',
+          eligibleCourses: [Course.TEC_INFO_INTEGRADO],
+          modality: VacancyModality.PRESENCIAL,
+          responsibilities: 'Atender chamados e configurar equipamentos.',
+          softSkills: 'Paciência, comunicação',
+          technicalSkills: 'Windows, redes básicas',
+          rejectionReason: 'A carga horária de 35h semanais passa do limite de 30h da Lei 11.788/2008. Corrija e reenvie.',
+        },
       ],
     });
   }
@@ -928,6 +1302,8 @@ async function main() {
     const reportPdfPath4 = await copyOfficialTemplatePdf(internship.id, 'PERIODIC_REPORT');
     const trePdfPath = await copyOfficialTemplatePdf(internship.id, 'TRE');
     const rfePdfPath = await copyOfficialTemplatePdf(internship.id, 'RFE');
+    const parecerPdfPath4 = await copyOfficialTemplatePdf(internship.id, 'PARECER_AVALIATIVO');
+    const declarationPdfPath4 = await documentFile(internship.id, 'FINAL_DECLARATION');
 
     await prisma.document.createMany({
       data: [
@@ -935,6 +1311,8 @@ async function main() {
         { type: 'PERIODIC_REPORT', status: 'APPROVED', internshipId: internship.id, fileUrl: reportPdfPath4 },
         { type: 'TRE', status: 'APPROVED', internshipId: internship.id, fileUrl: trePdfPath },
         { type: 'RFE', status: 'APPROVED', internshipId: internship.id, fileUrl: rfePdfPath },
+        { type: 'PARECER_AVALIATIVO', status: 'APPROVED', internshipId: internship.id, fileUrl: parecerPdfPath4 },
+        { type: 'FINAL_DECLARATION', status: 'APPROVED', internshipId: internship.id, fileUrl: declarationPdfPath4 },
       ],
     });
   }
@@ -1417,6 +1795,10 @@ async function main() {
     });
   }
 
+  for (const scenario of STATUS_SCENARIOS) {
+    await createScenario(scenario, defaultPassword);
+  }
+
   console.log('🎯 Estágios criados');
   console.log('\n✅ Seed concluído!');
   console.log('\n📋 USUÁRIOS CRIADOS:');
@@ -1427,7 +1809,7 @@ async function main() {
   console.log('   1️⃣  joao.silva@estudante.iff.edu.br - EM ANÁLISE');
   console.log('   2️⃣  maria.oliveira@estudante.iff.edu.br - APROVADO');
   console.log('   3️⃣  pedro.santos@estudante.iff.edu.br - EM ANDAMENTO');
-  console.log('   4️⃣  ana.costa@estudante.iff.edu.br - FINALIZADO (com TRE/RFE aprovados)');
+  console.log('   4️⃣  ana.costa@estudante.iff.edu.br - FINALIZADO - Concluído (100%)');
   console.log('   5️⃣  lucas.lima@estudante.iff.edu.br - CANCELADO');
   console.log('   6️⃣  carla.mendes@estudante.iff.edu.br - EM ANÁLISE');
   console.log('   7️⃣  bruno.oliveira@estudante.iff.edu.br - FINALIZADO RECENTE (sem documentos finais) ⭐');
@@ -1439,13 +1821,17 @@ async function main() {
   console.log('   1️⃣3️⃣  fernanda.rocha@estudante.iff.edu.br - APROVADO direto (baixar TCE oficial)');
   console.log('   1️⃣4️⃣  rafael.souza@estudante.iff.edu.br - SEM ESTÁGIO (demo)');
   console.log('   1️⃣5️⃣  camila.duarte@estudante.iff.edu.br - SEM ESTÁGIO (ensaio)');
+  console.log('\n🧪 UM ESTÁGIO POR SUBSTATUS:');
+  for (const scenario of STATUS_SCENARIOS) {
+    console.log(`   • ${scenario.email} - ${scenario.label}`);
+  }
   console.log('\n🏢 EMPRESAS:');
   console.log('   📧 rh@techcorp.com.br');
   console.log('   📧 contato@agrosul.com.br');
   console.log('   📧 recrutamento@medicore.com.br');
   console.log('   📧 jobs@brisklog.com.br');
   console.log('\n📌 VAGAS CRIADAS:');
-  console.log('   ✅ 14 vagas no total com status, modalidades e tipos variados');
+  console.log('   ✅ 16 vagas no total; jobs@brisklog.com.br tem uma vaga de cada status');
   console.log('\n⭐ TESTE DE DOCUMENTOS FINAIS:');
   console.log('   Use bruno.oliveira@estudante.iff.edu.br para testar:');
   console.log('   - Download de templates TRE e RFE');
